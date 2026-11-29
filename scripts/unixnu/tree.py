@@ -5,6 +5,7 @@ plus refer/, build/ and .cache/ for the scripts that expect them. Modules are sy
 their sources, so edits to a local module take effect on the next build; scripts are copied, since
 they locate the tree from their own real path. The device package appears as kits/<kit>.
 """
+import os
 import shutil
 from pathlib import Path
 
@@ -12,19 +13,65 @@ from . import components
 from .config import load_toml
 from .util import Error, log
 
+try:
+    import _winapi  # noqa: F401  (Windows junctions, no administrator needed)
+except ImportError:  # pragma: no cover - not Windows
+    _winapi = None
+
+
+def _is_junction(path):
+    check = getattr(path, 'is_junction', None)
+    return bool(check and check())
+
+
+def _remove(link):
+    if link.is_symlink():
+        link.unlink()
+    elif _is_junction(link):
+        link.rmdir()
+    elif link.exists():
+        if link.is_dir():
+            shutil.rmtree(link)
+        else:
+            link.unlink()
+
+
+def _fallback_link(target, link):
+    """Keep the module live without SeCreateSymbolicLinkPrivilege.
+
+    Windows 10/11 refuse symlinks without administrator rights or Developer Mode (WinError 1314).
+    A directory junction is a reparse point too, so edits to the module still take effect on the
+    next build; a regular file is hardlinked instead. Both stay inside the same volume, which is
+    the documented sibling layout.
+    """
+    if target.is_dir():
+        if _winapi is None:
+            return False
+        _winapi.CreateJunction(str(target), str(link))
+        return True
+    try:
+        os.link(target, link)
+    except OSError:
+        shutil.copy2(target, link)
+    return True
+
 
 def _clear_links(directory):
     if directory.is_dir():
         for entry in directory.iterdir():
-            if entry.is_symlink():
-                entry.unlink()
+            if entry.is_symlink() or _is_junction(entry):
+                _remove(entry)
 
 
 def _link(target, link):
+    target = Path(target).resolve()
     link.parent.mkdir(parents=True, exist_ok=True)
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(Path(target).resolve())
+    _remove(link)
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError:
+        if not _fallback_link(target, link):
+            raise
 
 
 def _copy_scripts(source, destination):
@@ -58,10 +105,10 @@ def assemble(ctx, modules):
     firmware = ctx.device / '.cache/firmware'
     firmware.mkdir(parents=True, exist_ok=True)
     link = tree / '.cache/firmware'
-    if link.is_symlink():
-        link.unlink()
+    if link.is_symlink() or _is_junction(link):
+        _remove(link)
     if not link.exists():
-        link.symlink_to(firmware)
+        _link(firmware, link)
     kit = ctx.board.get('board', {}).get('kit', ctx.name)
     for (kind, name), module in sorted(modules.items()):
         if kind in ('script', 'soc'):
@@ -80,7 +127,8 @@ def assemble(ctx, modules):
     for module, name in components.aliases(ctx, modules):
         if module.path is not None:
             _link(module.path, tree / {'driver': 'drivers', 'kit': 'kits'}[module.kind] / name)
-    if not (tree / 'package').is_symlink():
+    package_link = tree / 'package'
+    if not (package_link.is_symlink() or _is_junction(package_link)):
         raise Error('no package module: this repository or --local-package must provide package/')
     (tree / 'scripts').mkdir(exist_ok=True)
     bases = [ctx.root]

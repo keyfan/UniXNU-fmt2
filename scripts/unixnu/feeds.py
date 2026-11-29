@@ -16,6 +16,7 @@ separate checkouts. Nothing fetched or linked is copied into either repository.
 """
 import hashlib
 import os
+
 from pathlib import Path
 
 from .config import KINDS, LOCAL_KINDS, load_toml
@@ -205,6 +206,32 @@ def resolve(ctx):
     return result
 
 
+def _has_gitlinks(base):
+    """True when the commit records a submodule entry (mode 160000).
+
+    The device-fork snapshot carries its former submodule directories as ordinary files, so
+    .gitmodules is provenance only. Running `git submodule` there would start a shell script that
+    cannot run on every host (and would try to clone twenty modules the tree does not need);
+    `git ls-files --stage` is a builtin and answers the question directly.
+    """
+    for line in git(base, 'ls-files', '--stage', capture=True).splitlines():
+        if line.startswith('160000 '):
+            return True
+    return False
+
+
+def _pending_gitlinks(base):
+    """Repository-relative paths recorded as submodules and not checked out yet."""
+    pending = []
+    for line in git(base, 'ls-files', '--stage', capture=True).splitlines():
+        if not line.startswith('160000 '):
+            continue
+        path = line.split('\t', 1)[1].strip()
+        if not (base / path / '.git').exists():
+            pending.append(path)
+    return pending
+
+
 def update_submodules(ctx):
     """Check out module submodules recorded by this repository and the device repository."""
     bases = [ctx.root, ctx.device]
@@ -212,6 +239,13 @@ def update_submodules(ctx):
         bases.append(ctx.soc.path)
     for base in bases:
         if not (base / '.gitmodules').is_file():
+            continue
+        if not _has_gitlinks(base):
+            log(f'submodules {base}: no recorded submodule entries, nothing to check out')
+            continue
+        pending = _pending_gitlinks(base)
+        if not pending:
+            log(f'submodules {base}: recorded submodules are already checked out')
             continue
         log(f'submodules {base}')
         # A submodule with modified tracked files is under local development; leave its checkout alone.
