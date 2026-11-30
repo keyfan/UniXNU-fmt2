@@ -30,10 +30,12 @@ index 8bba078..7277e32 100644
  
  #include <mach/exclaves.h>
  
-@@ -7013,8 +7013,365 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -7013,8 +7013,366 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
++/* Defined even when the instrument is off: mac_vfs.c names it unconditionally. */
++volatile dev_t native_owner_cache_mounted_device = (dev_t)-1;
 +#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
 +#if !DEVELOPMENT && !DEBUG
 +#error The offline owner cache mount is a development instrument
@@ -58,7 +60,6 @@ index 8bba078..7277e32 100644
 +volatile uintptr_t native_owner_cache_current_root = 0;
 +volatile int native_owner_cache_native_union = 0;
 +volatile dev_t native_owner_cache_selected_device = NODEV;
-+volatile dev_t native_owner_cache_mounted_device = NODEV;
 +char native_owner_cache_device_path[64];
 +void native_owner_cache_checkpoint(int, int);
 +__attribute__((noinline)) void
