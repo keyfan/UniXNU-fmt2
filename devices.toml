@@ -5775,3 +5775,18 @@ board = "zorn"
 os_profile = "ipados-17.7.11-21H461"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "RamBlock", "VerifiedRoot", "GopFramebuffer", "XnuPrelink", "DarwinBoot"]
 record_state = "available"
+
+[[device]]
+name = "enchilada-keyfan-fmt2"
+repository = "keyfan/UniXNU-enchilada-fmt2"
+title = "OnePlus 6 (A6003), 6 GB RAM / 64 GB storage, format-2 port (keyfan)"
+title_zh = "一加 6（A6003，6GB/64GB），format 2 移植（keyfan）"
+format = 2
+legacy_page = "link"
+repository_id = 1477200368
+revision = "86683722ae20b3d684fd881dece909118a328db8"
+board = "enchilada"
+soc = "SDM845"
+os_profile = "ipados-17.7.11-21H461"
+components = ["ArmCpu", "ArmDTPlatform", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "GopFramebuffer", "ArmSmmu4K", "Adreno650", "AdrenoPM4", "AdrenoFirmware"]
+record_state = "available"
