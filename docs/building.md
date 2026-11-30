@@ -271,6 +271,8 @@ tree/
 
 Modules are symbolic links to their sources. Scripts are copied. The device `package/` appears as `kits/<board.kit>`. `.cache/firmware` links to the device repository's `.cache/firmware`, so every tree uses the same proprietary files.
 
+Every other top-level directory of the device repository is linked into the tree as well, because a copied script resolves its own root to the tree: `firmware/` (the blobs `gen-gmu-firmware.py` and `gen-sqe-firmware.py` read), `dts/` and `configs/` are board data a build reads, and they are carried by the same rule rather than by a list somebody has to remember to extend. `build`, `scripts` and `.cache` belong to the tree itself. A device repository can check the two sides agree with `scripts/check-tree-layout.py`, which reads this rule and every `ROOT`-relative directory its recipes use.
+
 ### ipsw
 
 The IPSW is read member by member. A remote IPSW is never downloaded as a whole. The zip directory and each needed member are read with HTTP range requests. Extracted members are cached in `out/ipsw/<build>/` and checked against the sha256 pins in `board.toml [ipsw.sha256]`.

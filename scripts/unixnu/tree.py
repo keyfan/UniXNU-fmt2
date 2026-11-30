@@ -109,6 +109,21 @@ def assemble(ctx, modules):
         _remove(link)
     if not link.exists():
         _link(firmware, link)
+    # Board-owned directories: the device repository's scripts are copied into the tree and
+    # resolve their inputs from the tree root, so every directory they read has to be here.
+    # The module directories above are handled by kind, and `build`, `scripts` and `.cache`
+    # are the tree's own; everything else in the device repository is board data the tree
+    # takes as a whole (firmware blobs, the board DTS, the selected configuration).
+    provided = {'drivers', 'kits', 'patches', 'refer', 'package', 'scripts', 'build',
+                '.cache', '.git', '.github'}
+    for child in sorted(ctx.device.iterdir()):
+        if not child.is_dir() or child.name in provided:
+            continue
+        link = tree / child.name
+        if link.is_symlink() or _is_junction(link):
+            _remove(link)
+        if not link.exists():
+            _link(child, link)
     kit = ctx.board.get('board', {}).get('kit', ctx.name)
     for (kind, name), module in sorted(modules.items()):
         if kind in ('script', 'soc'):
