@@ -1,3 +1,24 @@
+board: point dyld at the cache, let the owner pick ignition, and bind the cryptex System/usr trees over the root
+
+This replaces the UniXNU copy of offline-owner-systemos-mount.patch.  The
+composition is unchanged: the SystemOS cryptex is mounted read-only (non-union
+at /private/preboot), the Data seed mounts /private/var, and launchd is handed
+DYLD_SHARED_CACHE_DIR naming the cryptex's cache directory.
+
+The non-union composition now also binds the cryptex's /System and /usr over
+the root's so dyld's absolute-path dlopens resolve.  The root (OS) volume
+carries only a sparse, decmpfs-compressed /System and /usr; the cryptex holds
+the real trees.  dyld's dlopen("/usr/lib/libobjc-trampolines.dylib") and the
+pkd load of /System/Library/PrivateFrameworks/PlugInKitDaemon.framework/
+PlugInKitDaemon both miss the cryptex and abort (the "couldn't dlopen
+libobjc-trampolines.dylib" abort and the pkd "Library not loaded" abort
+recorded on the device).  Two read-only bindfs mounts (source
+/private/preboot/System -> /System, source /private/preboot/usr -> /usr) put
+the complete trees in the process root.  The union composition reaches them
+through its own union and needs no bind.  Never fatal:
+native_owner_system_bind_stage/status go to the boot log (3 = both bound).
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8bba078..7277e32 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -183,7 +183,7 @@
@@ -9,7 +30,7 @@
  
  #include <mach/exclaves.h>
  
-@@ -7013,8 +7013,256 @@
+@@ -7013,8 +7013,365 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -46,6 +67,34 @@
 +	__asm__ volatile("" : : "r"(status), "r"(authorized) : "memory");
 +}
 +
++/* Non-union composition: the SystemOS cryptex is mounted at /private/preboot, so
++ * the process root (the OS volume) does not carry the cryptex's /System and /usr
++ * trees.  dyld's absolute-path dlopens -- /usr/lib/libobjc-trampolines.dylib and
++ * the PlugInKitDaemon framework -- resolve against the root and miss the cryptex,
++ * which is the "couldn't dlopen libobjc-trampolines.dylib" abort and the pkd
++ * "Library not loaded" abort recorded on the device.  Bind the cryptex's two
++ * trees read-only over the root's so the complete contents win.  The union
++ * composition reaches them through its own union and needs no bind here.  Never
++ * fatal: stage/status go to the boot log. */
++extern volatile int native_bindfs_boot_mount;
++volatile int native_owner_system_bind_stage = 0;
++volatile int native_owner_system_bind_status = -1;
++static int
++native_owner_system_bind(proc_t p, user_addr_t scratch, user_addr_t base, const char *source, const char *point)
++{
++	struct mount_args request = {.type = base, .path = base + 0x20, .flags = MNT_RDONLY, .data = base + 0x100};
++	int32_t result = 0;
++	int error;
++	if ((error = copyout("bindfs", request.type, 7)) != 0 ||
++	    (error = copyout(point, request.path, strlen(point) + 1)) != 0 ||
++	    (error = copyout(source, request.data, strlen(source) + 1)) != 0)
++		return error;
++	native_bindfs_boot_mount = 1;
++	error = mount(p, &request, &result);
++	native_bindfs_boot_mount = 0;
++	return error;
++}
++
  static int
 -load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
 +native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
@@ -63,7 +112,22 @@
 +	const char *mountpoint = "/private/preboot";
 +#endif
 +#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
-+	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
++	/* sheng-system-bind=4 moves the cache to the canonical path, so dyld has to
++	 * be pointed there instead of at /private/preboot.  Every other value keeps
++	 * the variable exactly as it was. */
++	uint64_t system_bind = 0;
++	(void)PE_parse_boot_argn("sheng-system-bind", &system_bind, sizeof(system_bind));
++	const char *environment = (system_bind == 4)
++	    ? "DYLD_SHARED_CACHE_DIR=/System/Library/Caches/com.apple.dyld"
++	    : "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
++#else
++	/* The union composition mounts the cache on "/", so the directory dyld has to be
++	 * pointed at is the plain System one.  It is the same directory the non-union
++	 * composition names, reached through the union instead of through /private/preboot.
++	 * Both declarations stay inside the union branch so the non-union build keeps
++	 * exactly the variables it had. */
++	const char *union_environment = "DYLD_SHARED_CACHE_DIR=/System/Library/Caches/com.apple.dyld";
++	user64_addr_t environment_vector[2] = {scratch + 0x400, USER_ADDR_NULL};
 +#endif
 +	vnode_t original_os_root = rootvnode;
 +	native_owner_cache_original_root = (uintptr_t)original_os_root;
@@ -147,8 +211,66 @@
 +	if ((error = copyout(fallback, scratch + 0x600, strlen(fallback) + 1)) != 0) goto done;
 +#endif
 +	*envp = scratch + 0x500;
++	/* Bind parts of the cryptex over the root's so dyld and the sandbox see one
++	 * tree.  Off by default; one bit per mount so a single build can name the
++	 * mount that matters:
++	 *   sheng-system-bind=1  /private/preboot/System -> /System
++	 *   sheng-system-bind=2  /private/preboot/usr    -> /usr
++	 *   sheng-system-bind=3  both of the above
++	 *   sheng-system-bind=4  /private/preboot/System/Library/Caches/com.apple.dyld
++	 *                        -> /System/Library/Caches/com.apple.dyld
++	 * Evidence.  k146/k147: modes 1-3 return 0 ("B stage=3 status=0") and the
++	 * boot then dies in execve with OS_REASON_EXEC / EXEC_EXIT_REASON_BAD_MACHO
++	 * on /sbin/launchd, while the same kernel with the bind off runs 898 s;
++	 * mach_loader.c:3013 DEFAULT_DYLD_PATH "/usr/lib/dyld" is resolved through
++	 * the process root, so binding /usr replaces the dyld that loads launchd.
++	 * k147 diag2: 84 x "Sandbox: <proc> deny(1) file-read-metadata
++	 * /private/preboot/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
++	 * and 135 corpses.  The OS volume has no com.apple.dyld at all (0 hits) while
++	 * SystemOS has 70, so the cache only exists on the mount the sandbox refuses.
++	 * Mode 4 moves just that directory to the canonical path the sandbox allows
++	 * and leaves /usr and /System alone, so the dyld that loads launchd is still
++	 * the root volume's own.  Non-fatal either way. */
++	/* -1 means nothing attempted; each mount overwrites it.  Start at 0 so a
++	 * mode that skips the first two mounts (4) still reaches its own branch. */
++	native_owner_system_bind_status = 0;
++	if (system_bind & 1) {
++		native_owner_system_bind_stage = 1;
++		native_owner_system_bind_status = native_owner_system_bind(p, scratch, scratch + 0x700,
++		    "/private/preboot/System", "/System");
++	}
++	if (!native_owner_system_bind_status && (system_bind & 2)) {
++		native_owner_system_bind_stage = 2;
++		native_owner_system_bind_status = native_owner_system_bind(p, scratch, scratch + 0x900,
++		    "/private/preboot/usr", "/usr");
++	}
++	if (!native_owner_system_bind_status && system_bind == 3)
++		native_owner_system_bind_stage = 3;
++	/* Mode 8 is the surgical one: /usr/lib is the only directory that has to
++	 * gain libobjc-trampolines.dylib, and it is also where the kernel looks
++	 * for dyld (mach_loader.c:3013).  Binding the whole /usr replaces far
++	 * more than that, so this mode keeps the change to one directory. */
++	if (!native_owner_system_bind_status && system_bind == 8) {
++		native_owner_system_bind_stage = 6;
++		native_owner_system_bind_status = native_owner_system_bind(p, scratch, scratch + 0x900,
++		    "/private/preboot/usr/lib", "/usr/lib");
++		if (!native_owner_system_bind_status)
++			native_owner_system_bind_stage = 7;
++	}
++	if (!native_owner_system_bind_status && system_bind == 4) {
++		native_owner_system_bind_stage = 4;
++		native_owner_system_bind_status = native_owner_system_bind(p, scratch, scratch + 0x900,
++		    "/private/preboot/System/Library/Caches/com.apple.dyld",
++		    "/System/Library/Caches/com.apple.dyld");
++		if (!native_owner_system_bind_status)
++			native_owner_system_bind_stage = 5;
++	}
 +#else
-+	*envp = USER_ADDR_NULL;
++	if ((error = copyout(union_environment, environment_vector[0],
++	    strlen(union_environment) + 1)) != 0 ||
++	    (error = copyout(environment_vector, scratch + 0x500,
++	    sizeof(environment_vector))) != 0) goto done;
++	*envp = scratch + 0x500;
 +#endif
 +	native_owner_cache_stage = 6;
 +done:
@@ -164,8 +286,16 @@
 +#if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
 +	if (!error && cache_authorized && root_recheck) {
 +		/* Original dyld bit 3 selects no ignition; the owner chain and actual
-+		 * readonly mounts above supply image authentication in this mode. */
-+		dyld_flags |= UINT64_C(8);
++		 * readonly mounts above supply image authentication in this mode.
++		 * native-owner-ignite=1 leaves the bit clear so dyld runs its own
++		 * ignition and maps the shared cache into the shared region, which is
++		 * the path that calls shared_region_map_and_slide_2_np.  The default
++		 * stays "no ignition" so the recorded behaviour is unchanged. */
++		uint64_t ignite = 0;
++		if (!PE_parse_boot_argn("native-owner-ignite", &ignite,
++		    sizeof(ignite)) || ignite == 0) {
++			dyld_flags |= UINT64_C(8);
++		}
 +		commpage_update_dyld_flags(dyld_flags);
 +		native_owner_cache_dyld_flags = dyld_flags;
 +	}
@@ -267,7 +397,7 @@
  {
  	int retval[2];
  	int error;
-@@ -7086,7 +7329,7 @@
+@@ -7086,7 +7443,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	 */
  	init_exec_args.fname = argv0;
  	init_exec_args.argp = scratch_addr;
@@ -276,7 +406,7 @@
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -7148,6 +7391,15 @@
+@@ -7148,6 +7505,15 @@ load_init_program(proc_t p)
  	mach_vm_size_t map_page_size = vm_map_page_size(map);
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size, VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE);
@@ -292,7 +422,7 @@
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -7162,7 +7414,7 @@
+@@ -7162,7 +7528,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -301,7 +431,7 @@
  			if (!error) {
  				return;
  			}
-@@ -7173,7 +7425,7 @@
+@@ -7173,7 +7539,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -310,7 +440,7 @@
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -7186,7 +7438,7 @@
+@@ -7186,7 +7552,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);

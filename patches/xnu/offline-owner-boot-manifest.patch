@@ -1,6 +1,6 @@
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -566,6 +566,69 @@
+@@ -566,6 +566,74 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
  	return result;
  }
  
@@ -23,9 +23,22 @@
 +	static const char domain[] = "VerifiedRoot.OwnerBootSet.v1";
 +	uint8_t rootDigest[48], cacheDigest[48], digest[48];
 +	uint8_t rootRole = 1, cacheRole = 2;
++	// The firmware (or the payload device tree) may already supply the owner identity: the ADT carries
++	// boot-manifest-hash so mount(8) can read it without this kernel hashing 73 MiB of manifests in
++	// software SHA384, which deadlocks on this board (device accelerated crypto: 0).  Check that first
++	// and treat an existing identity as success: the callers only test the return value.
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (!chosen) { native_owner_boot_manifest_status = 2; return 0; }
++	// Never replace an existing firmware/Apple identity with an owner identity.
++	if (chosen->getProperty("boot-manifest-hash") || chosen->getProperty("owner-boot-manifest-domain")) {
++		chosen->release();
++		native_owner_boot_manifest_status = 3;
++		return 1;
++	}
 +	if (rootDevice == cacheDevice ||
 +	    !native_verified_block_manifest_sha384(rootDevice, rootUUID, rootDigest) ||
 +	    !native_verified_block_manifest_sha384(cacheDevice, cacheUUID, cacheDigest)) {
++		chosen->release();
 +		native_owner_boot_manifest_status = 1;
 +		return 0;
 +	}
@@ -37,14 +50,6 @@
 +	SHA384_Update(&context, &cacheRole, sizeof(cacheRole));
 +	SHA384_Update(&context, cacheDigest, sizeof(cacheDigest));
 +	SHA384_Final(digest, &context);
-+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-+	if (!chosen) { native_owner_boot_manifest_status = 2; return 0; }
-+	// Never replace an existing firmware/Apple identity with an owner identity.
-+	if (chosen->getProperty("boot-manifest-hash") || chosen->getProperty("owner-boot-manifest-domain")) {
-+		chosen->release();
-+		native_owner_boot_manifest_status = 3;
-+		return 0;
-+	}
 +	OSData *value = OSData::withBytes(digest, sizeof(digest));
 +	OSData *tag = OSData::withBytes(domain, sizeof(domain));
 +	bool tagged = tag && chosen->setProperty("owner-boot-manifest-domain", tag);
