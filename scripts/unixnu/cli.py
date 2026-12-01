@@ -276,8 +276,19 @@ def cmd_ipsw(ctx):
             print(source.extract(component))
 
 
+def module_pin(ctx, module, locked, sources):
+    """The commit a module is pinned to, including a local checkout of a pinned source."""
+    if module.origin == 'git':
+        return feeds.pinned_revision(ctx, module, locked)
+    if module.local:
+        entry = sources.get((module.kind, module.name)) or {}
+        return entry.get('commit') or None
+    return None
+
+
 def cmd_status(ctx):
     modules = feeds.resolve(ctx)
+    sources, _ = feeds.read_sources(ctx)
     if ctx.soc:
         modules[('soc', ctx.soc.name)] = ctx.soc
     locked = feeds.lock_read(ctx)
@@ -293,7 +304,7 @@ def cmd_status(ctx):
         identity = components.source_identity(ctx, module)
         resolved.append({'kind': kind, 'name': name, 'path': str(module.path) if module.path else None,
                          'origin': module.origin, 'local': module.local, 'revision': revision,
-                         'pin': None if module.local else feeds.pinned_revision(ctx, module, locked) or spec.get('revision'),
+                         'pin': module_pin(ctx, module, locked, sources) or spec.get('revision'),
                          'scope': spec.get('scope'), 'repository': (module.source or {}).get('git') or
                          ('https://' + identity if identity else spec.get('repository'))})
     patch_order = patches.plan(ctx, modules) if ctx.schema_version == 2 else []
@@ -320,6 +331,7 @@ def cmd_status(ctx):
                 print(f'component {module["name"]:23} {module["scope"]}')
         for index, path in enumerate(patch_order, 1):
             print(f'patch    {index:02} {path}')
+    revisions = {(entry['kind'], entry['name']): entry['revision'] for entry in resolved}
     unpinned = []
     for (kind, name), module in sorted(modules.items()):
         extra = ''
@@ -327,11 +339,22 @@ def cmd_status(ctx):
             pinned = feeds.pinned_revision(ctx, module, locked)
             extra = f' pinned {pinned[:12]}' if pinned else ' NOT LOCKED'
         elif module.local:
+            pin = module_pin(ctx, module, locked, sources)
             try:
-                extra = ' (dirty)' if git(module.path, 'status', '--porcelain', '--', '.').strip() else ' (clean)'
+                clean = not git(module.path, 'status', '--porcelain', '--', '.').strip()
             except Error:
-                extra = ' (not a git work tree)'
-            unpinned.append(f'{kind}:{name}')
+                clean = None
+            if pin:
+                revision = revisions.get((kind, name))
+                why = ('uncommitted changes' if clean is False else
+                       'not a git work tree' if clean is None else
+                       None if revision == pin else f'at {(revision or "unknown")[:12]}')
+                extra = f' pinned {pin[:12]} (local checkout{", " + why if why else ""})'
+                if why:
+                    unpinned.append(f'{kind}:{name} ({why})')
+            else:
+                extra = ' (clean)' if clean else ' (dirty)' if clean is False else ' (not a git work tree)'
+                unpinned.append(f'{kind}:{name}')
         print(f'{kind:8} {name:24} {module.origin}{extra}')
     if unpinned:
         print(f'\nnot reproducible: {len(unpinned)} local source(s) are not pinned by unixnu.lock')
