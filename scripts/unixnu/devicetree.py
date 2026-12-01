@@ -378,6 +378,15 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
     cpus = next((entry for entry in root.children if entry.name == 'cpus'), None)
     if cpus is None:
         raise Error('Hardware DTS requires /cpus')
+    # payload.adt.cpu_topology in schema 2.  "hardware" keeps the SoC's own E/P
+    # split (unixnu,cluster-type in the DTS); "smp" asks for one logical cluster,
+    # which XNU's topology parser reads as CLUSTER_TYPE_SMP when the property is
+    # absent.  Before this was read here the key existed in board.toml and reached
+    # nothing: adding unixnu,cluster-type to the DTS would have silently switched
+    # the kernel to two clusters.
+    topology = str(options.get('cpu_topology', 'hardware')).lower()
+    if topology not in ('hardware', 'smp'):
+        raise Error(f"payload.adt.cpu_topology must be hardware or smp, got {topology!r}")
     cpu_nodes = []
     for entry in cpus.children:
         if not entry.enabled():
@@ -389,7 +398,11 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
                       ('state', b'running\0' if not cpu_nodes else b'waiting\0'), ('device_type', b'cpu\0'),
                       ('compatible', entry.properties['compatible']),
                       ('timebase-frequency', struct.pack('<I', cpus.scalar('timebase-frequency')))]
-        if 'unixnu,cluster-type' in entry.properties:
+        if topology == 'smp':
+            # One logical cluster.  The hardware E/P class stays in the DTS; the ADT
+            # the kernel reads carries no cluster-type, which is how XNU spells SMP.
+            pass
+        elif 'unixnu,cluster-type' in entry.properties:
             # XNU reads the cluster type as an integer character: 'E' or 'P'.
             kind = entry.strings('unixnu,cluster-type')
             if kind not in (['E'], ['P']):
