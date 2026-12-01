@@ -93,7 +93,18 @@ def settings(ctx, uefi):
     config = load_toml(uefi / 'Resources/Configs' / f'{fw["config"]}.toml') if fw.get('config') else {}
     values = dict(DEFAULTS)
     values.update(config.get('boot_image', {}))
-    values.update(ctx.board.get('bootimg', {}).get('image', {}))
+    # board.toml carries the load addresses in [bootimg] and the rest of the
+    # header in [bootimg.image].  Only the second table used to be read, so a
+    # board that spelled `tags_offset = 0x100` in [bootimg] still got the
+    # default 0x1e00000 -- and the check that reads the produced header back
+    # is what caught it, after the image job had already gone green on the
+    # build step.  Scalars from [bootimg] apply now; [bootimg.image] still wins
+    # because it is the more specific table.
+    board_bootimg = ctx.board.get('bootimg', {})
+    for key in MKBOOTIMG_FLAGS:
+        if key in board_bootimg:
+            values[key] = board_bootimg[key]
+    values.update(board_bootimg.get('image', {}))
     fd = config.get('uefi_fd', {})
     return values, fd.get('base'), fd.get('size'), config.get('boot_shim', {}).get('requires_kernel_header', True), config
 
