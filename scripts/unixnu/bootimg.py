@@ -23,6 +23,32 @@ MKBOOTIMG_FLAGS = ('base', 'kernel_offset', 'tags_offset', 'pagesize', 'header_v
                    'os_patch_level', 'ramdisk_offset', 'second_offset', 'cmdline')
 
 
+def shim_header_mismatch(shim, base, size, requires_header):
+    """Why the shim's ARM64 header is not the one the firmware volume needs.
+
+    The pinned Mu-Silicium BootShim.S writes ``.quad FD_SIZE`` into
+    ``image_size`` (offset 16) and its ``_CopyLoop`` copies exactly ``FD_SIZE``
+    bytes, so the header describes the FIRMWARE VOLUME, not the shim plus the
+    volume.  The first version of this check demanded ``len(shim) + size`` and
+    refused every boot image the pinned revision can produce -- the number it
+    wanted is the one a later BootShim computes as
+    ``FD_SIZE + (_Payload - _Head)``.  Both spellings are accepted; the volume
+    size alone is what the copy loop actually moves, so it is what the check
+    measures.
+    """
+    if not requires_header:
+        return None
+    if shim[56:60] != b'ARM\x64':
+        return 'the shim carries no ARM64 magic at offset 56'
+    text, image = struct.unpack_from('<QQ', shim, 8)
+    if text != base:
+        return f'the shim header puts the image at {text:#x}, the firmware volume is at {base:#x}'
+    if image not in (size, len(shim) + size):
+        return (f'the shim header says the image is {image:#x} bytes; the firmware volume is {size:#x} '
+                f'and the shim adds {len(shim):#x}')
+    return None
+
+
 def compile_shim(uefi, base, size, requires_header, scratch):
     clang, objcopy, nm = tool('clang'), tool('llvm-objcopy', 'brew install llvm'), tool('llvm-nm', 'brew install llvm')
     source = uefi / 'BootShim/BootShim.S'
@@ -37,8 +63,9 @@ def compile_shim(uefi, base, size, requires_header, scratch):
     offset = next((int(line.split()[0], 16) for line in symbols.splitlines() if line.endswith(' _Payload')), None)
     if offset != len(shim):
         raise Error('a literal pool or padding separates the _Payload label from the appended firmware volume')
-    if requires_header and (shim[56:60] != b'ARM\x64' or struct.unpack_from('<QQ', shim, 8) != (base, len(shim) + size)):
-        raise Error('the ARM64 image header does not describe the shim plus the firmware volume')
+    problem = shim_header_mismatch(shim, base, size, requires_header)
+    if problem:
+        raise Error(f'the ARM64 image header does not describe the firmware volume: {problem}')
     return shim
 
 
