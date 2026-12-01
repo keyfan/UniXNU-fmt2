@@ -18,6 +18,7 @@
 ../../../../../patches/xnu/native-arm-pan.patch
 ../../../../../patches/xnu/native-dt-panic-region.patch
 ../../../../../patches/xnu/native-lookup-trace.patch
+../../../../../patches/xnu/native-panic-reset.patch
 ../../../../../patches/xnu/native-priv-work-interval.patch
 ../../../../../patches/xnu/native-quiet-managed-page-report.patch
 ../../../../../patches/xnu/native-text-fixup.patch

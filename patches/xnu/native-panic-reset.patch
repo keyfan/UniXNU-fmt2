@@ -1,0 +1,86 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index d0149a6..984e2f0 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1092,6 +1092,18 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ 	}
+ 
+ skip_to_haltRestart:
++#if defined(XNU_PANIC_RESET) && XNU_PANIC_RESET
++	/*
++	 * A restart or panic restart reaches this label with no platform callback
++	 * installed, and the caller reads -1 as "the machine kept running".
++	 * Reset the SoC through PSCI instead, after the panic buffers above have
++	 * been flushed.  kPEPanicSync and kPEHangCPU never reach this label.
++	 */
++	if ((type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts ||
++	    type == kPERestartCPU) && PE_panic_reset_armed()) {
++		PE_panic_reset();
++	}
++#endif /* XNU_PANIC_RESET */
+ 	if (gIOPlatform) {
+ 		// note that this will not necessarily halt or restart the system...
+ 		// Implementors of this function will check the type and take action accordingly
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 433b6cd..a355652 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -516,6 +516,42 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 	}
+ }
+ 
++#if defined(XNU_PANIC_RESET) && XNU_PANIC_RESET
++/*
++ * This kernel installs no PE_halt_restart, so PEHaltRestart() answers -1 and
++ * every panic ends in panic_spin_forever(): the SoC is left in whatever state
++ * the fault made and only the watchdog eventually resets it.  sdm845.dtsi
++ * declares psci with method = "smc", so PSCI SYSTEM_RESET is reachable from
++ * EL1 and needs no firmware callback.
++ *
++ * panic-reset=0 keeps the old spin for a session that wants the crash frozen.
++ */
++#define PSCI_SYSTEM_RESET 0x84000009u
++
++int
++PE_panic_reset_armed(void)
++{
++	unsigned int armed = 0;
++
++	if (PE_parse_boot_argn("panic-reset", &armed, sizeof(armed))) {
++		return armed != 0;
++	}
++	return 1;
++}
++
++void
++PE_panic_reset(void)
++{
++	register uint64_t function_id __asm__("x0") = PSCI_SYSTEM_RESET;
++
++	__asm__ volatile ("smc #0" : "+r" (function_id) : : "memory");
++
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++#endif /* XNU_PANIC_RESET */
++
+ void
+ PE_create_console(void)
+ {
+diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
+index ed297f6..a7a3a7a 100644
+--- a/pexpert/pexpert/pexpert.h
++++ b/pexpert/pexpert/pexpert.h
+@@ -415,6 +415,11 @@ extern boolean_t PE_imgsrc_mount_supported(void);
+ 
+ extern void PE_panic_hook(const char *str);
+ 
++#if defined(XNU_PANIC_RESET) && XNU_PANIC_RESET
++extern int PE_panic_reset_armed(void);
++extern void PE_panic_reset(void);
++#endif /* XNU_PANIC_RESET */
++
+ extern void PE_init_cpu(void);
+ 
+ extern void PE_handle_ext_interrupt(void);

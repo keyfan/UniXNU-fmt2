@@ -549,15 +549,26 @@ if [ "$(cat "$OWNER_CARRIER_STAMP" 2>/dev/null || echo 0:0)" != "$OWNER_CACHE_CA
   printf '%s\n' "$OWNER_CACHE_CARRIER:$OWNER_CACHE_CARRIER_WRONG_UUID" > "$OWNER_CARRIER_STAMP"
 fi
 DT_PANIC_REGION=${XNU_DT_PANIC_REGION:-0}
+PANIC_RESET=${XNU_PANIC_RESET:-0}
 if [ "$DT_PANIC_REGION" != 0 ] && [ "$DT_PANIC_REGION" != 1 ]; then
   echo 'XNU_DT_PANIC_REGION must be 0 or 1' >&2
   exit 1
 fi
-EXTRA_MAKE_ARGS+=("pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=$DT_PANIC_REGION")
+if [ "$PANIC_RESET" != 0 ] && [ "$PANIC_RESET" != 1 ]; then
+  echo 'XNU_PANIC_RESET must be 0 or 1' >&2
+  exit 1
+fi
+EXTRA_MAKE_ARGS+=("pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=$DT_PANIC_REGION -DXNU_PANIC_RESET=$PANIC_RESET")
 DT_PANIC_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.dt-panic-region-mode
-if [ "$(cat "$DT_PANIC_STAMP" 2>/dev/null || echo 0)" != "$DT_PANIC_REGION" ]; then
+if [ "$(cat "$DT_PANIC_STAMP" 2>/dev/null || echo 0)" != "$DT_PANIC_REGION:$PANIC_RESET" ]; then
   rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/pexpert/DEVELOPMENT/pe_init.o"
-  printf '%s\n' "$DT_PANIC_REGION" > "$DT_PANIC_STAMP"
+  printf '%s\n' "$DT_PANIC_REGION:$PANIC_RESET" > "$DT_PANIC_STAMP"
+fi
+EXTRA_MAKE_ARGS+=("IOPlatformExpert.cpo_CFLAGS_ADD=-DXNU_PANIC_RESET=$PANIC_RESET")
+PANIC_RESET_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.panic-reset-mode
+if [ "$(cat "$PANIC_RESET_STAMP" 2>/dev/null || echo 0)" != "$PANIC_RESET" ]; then
+  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo"
+  printf '%s\n' "$PANIC_RESET" > "$PANIC_RESET_STAMP"
 fi
 ZONE_PGZ_PROBE=${XNU_ZONE_PGZ_ALIGNMENT_PROBE:-0}
 if [ "$ZONE_PGZ_PROBE" != 0 ] && [ "$ZONE_PGZ_PROBE" != 1 ]; then
