@@ -214,15 +214,29 @@ def cmd_bootimg(ctx):
         configured_dtb = ctx.board.get('bootimg', {}).get('dtb')
         dtb = ctx.tree / configured_dtb if configured_dtb else None
     ramdisk = None
+    # A board whose firmware maps only the window the bootloader reserved for an
+    # initrd cannot carry the payload volume in the boot image: [payload]
+    # in_boot_image = false says so, and this is the one place that decides.
+    # --ramdisk FILE still overrides it, because an explicit request is the
+    # caller's to make; the board key is what a release uses.
+    carry_payload = ctx.board.get('payload', {}).get('in_boot_image', True)
     if ctx.args.ramdisk and ctx.args.ramdisk != 'none':
         ramdisk = expand(ctx.args.ramdisk)
-    elif not ctx.args.ramdisk and payload.paths(ctx)[1].is_file():
+    elif not ctx.args.ramdisk and carry_payload and payload.paths(ctx)[1].is_file():
         ramdisk = payload.paths(ctx)[1]
         log(f'ramdisk: {ramdisk} (use --ramdisk none for an empty one)')
-    if ctx.args.ramdisk != 'none' and (not ctx.args.ramdisk or ramdisk.resolve() == payload.paths(ctx)[1].resolve()):
+    if ramdisk is not None and ramdisk.resolve() == payload.paths(ctx)[1].resolve():
         payload.require_complete(ctx)
     if ramdisk is None:
-        log('ramdisk: empty; build payload or pass --ramdisk FILE to include configured boot entries')
+        if carry_payload:
+            log('ramdisk: empty; build payload or pass --ramdisk FILE to include configured boot entries')
+        else:
+            # The payload is still built for this board, it is just flashed to a
+            # partition instead of riding the boot image, so a half-finished
+            # payload build must still stop the release here.
+            if payload.paths(ctx)[1].is_file():
+                payload.require_complete(ctx)
+            log('ramdisk: empty by board policy ([payload] in_boot_image = false); flash the payload volume to its partition')
     bootimg.build(ctx, uefi, fd, dtb, ramdisk, expand(ctx.args.output) if ctx.args.output else None)
 
 
