@@ -72,6 +72,20 @@ class PayloadPendingTests(unittest.TestCase):
             cli.cmd_bootimg(self.ctx)
             self.assertIsNone(pack.call_args.args[4])
 
+    def test_board_keeps_the_payload_out_of_the_boot_image(self):
+        self.ctx.board = {'payload': {'in_boot_image': False}}
+        with patch.object(cli, 'need_uefi', return_value=Path('uefi')), patch.object(cli.bootimg, 'build') as pack:
+            cli.cmd_bootimg(self.ctx)
+            self.assertIsNone(pack.call_args.args[4])
+
+    def test_board_policy_still_refuses_a_half_finished_payload(self):
+        payload.begin_build(self.ctx)
+        self.ctx.board = {'payload': {'in_boot_image': False}}
+        with patch.object(cli, 'need_uefi', return_value=Path('uefi')), patch.object(cli.bootimg, 'build') as pack:
+            with self.assertRaisesRegex(Error, 'latest payload build did not complete'):
+                cli.cmd_bootimg(self.ctx)
+            pack.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
