@@ -213,6 +213,16 @@ def cmd_bootimg(ctx):
     if dtb is None:
         configured_dtb = ctx.board.get('bootimg', {}).get('dtb')
         dtb = ctx.tree / configured_dtb if configured_dtb else None
+    if dtb is None:
+        # The payload step is what compiles the board's device tree, and it
+        # writes it under this build's work directory rather than the tree.
+        # Without this fallback "unixnu bootimg" right after "unixnu build
+        # payload" would refuse with "device tree (--dtb) not found: None",
+        # when the only tree the image needs is the one just compiled.
+        compiled = ctx.work / 'device-tree/hardware.dtb'
+        if compiled.is_file():
+            dtb = compiled
+            log(f'device tree: {compiled} (compiled by the payload step)')
     ramdisk = None
     # A board whose firmware maps only the window the bootloader reserved for an
     # initrd cannot carry the payload volume in the boot image: [payload]
