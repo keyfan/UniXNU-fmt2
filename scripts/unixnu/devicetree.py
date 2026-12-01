@@ -356,6 +356,20 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
         volume = str(uuid.UUID(options['root_match_volume_uuid'])).upper()
         chosen.append(('root-matching', ('<dict><key>IOProviderClass</key><string>IOMedia</string>'
                        '<key>IOPropertyMatch</key><dict><key>UUID</key><string>' + volume + '</string></dict></dict>\0').encode()))
+    # A panic log the kernel can write before the root volume exists.  pe_init.c's
+    # check_for_panic_log() reads the length from /chosen and the range from the root
+    # node "pram" -- but only when XNU_DT_PANIC_REGION is on, which is what replaces
+    # the Apple PLATFORM_PANIC_LOG_PADDR that this board has no address for.  Without
+    # both, a panic between PE_init_platform and bsd_init leaves no trace anywhere:
+    # no console, no pstore, and the sweetlog ring lives in a volume nothing mounted.
+    panic_region = None
+    if options.get('panic_log'):
+        base, _, size = str(options['panic_log']).partition(':')
+        base, size = int(base, 0), int(size, 0)
+        if base % 0x1000 or size % 0x1000 or not 0x1000 <= size <= 0x100000 or base + size >= 1 << 40:
+            raise Error(f'payload.adt.panic_log {options["panic_log"]!r} is not a whole 4 KiB range of 4 KiB to 1 MiB')
+        panic_region = (base, size)
+        chosen.append(('embedded-panic-log-size', struct.pack('<I', size)))
     if data and not options.get('persistent_data'):
         chosen.append(('ephemeral-storage', struct.pack('<I', 1)))
     if payload.get('text_fixups'):
@@ -375,6 +389,10 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
     mappings += [('GpuAddon', bytes(16))] if addon else []
     mappings += [('RootPolicies', bytes(16))] if root_policies else []
     children = [node('chosen', chosen, [node('memory-map', mappings), node('manifest-properties'), *chosen_children])]
+    if panic_region:
+        # The range itself, as two 64-bit cells: pe_init.c requires exactly
+        # 2 * sizeof(uintptr_t) bytes and maps [0] for the whole of [1].
+        children.append(node('pram', [('reg', struct.pack('<QQ', *panic_region))]))
     cpus = next((entry for entry in root.children if entry.name == 'cpus'), None)
     if cpus is None:
         raise Error('Hardware DTS requires /cpus')
