@@ -40,8 +40,19 @@ struct ctx {
 #endif
 #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
 
+/* Last resort, and the way out of this renderer: reset the SoC through PSCI.
+ *
+ * The phone has no console this early, so the only channel that carries the
+ * message is PANIC_TEXT, and only a reset gets the phone to the boot that
+ * repaints that buffer on the banner.  sdm845.dtsi declares psci with
+ * method = "smc", so SYSTEM_RESET is reachable from EL1 with no firmware
+ * callback (the same call native-panic-reset.patch makes on the panic halt
+ * path).  If the smc does not take, the wfe loop keeps the core quiet. */
 __attribute__((noreturn)) static void park (void)
 {
+  register u64 function_id __asm__("x0") = 0x84000009UL;   /* PSCI SYSTEM_RESET */
+
+  __asm__ volatile ("dsb sy; smc #0" : "+r" (function_id) : : "memory");
   for (;;) {
     __asm__ volatile ("wfe");
   }
@@ -226,15 +237,18 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.rb   = v->v_rowbytes;
   g.w    = v->v_width;
   g.h    = v->v_height;
-  if (g.base == 0 || v->v_depth != 32 || fmt == 0) {
+  if (fmt == 0) {
     park ();
   }
-
-  /* First panic wins: a marker in the last row's first two pixels means a panic already drew
-   * the screen; a later panic (another thread or exception) must not overwrite it. */
-  volatile u32 *mark = (volatile u32 *)(g.base + (u64)(g.h - 1) * g.rb);
-  if (mark[0] == 0xC0FFEE11u && mark[1] == 0x5CEEDA7Au) {
-    park ();
+  /* A frame buffer that is not usable yet must not swallow the message: put()
+   * copies every character into PANIC_TEXT first, and a zero width and height
+   * makes it skip the pixel stores.  park() resets the SoC, so the next boot's
+   * banner can repaint that buffer. */
+  if (g.base == 0 || v->v_depth != 32) {
+    g.base = (u8 *)1;
+    g.rb   = 1;
+    g.w    = 0;
+    g.h    = 0;
   }
   g.x = 0;
   g.y = g.h / 8;
@@ -276,8 +290,6 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
   hex (&g, "\nfree=", *(volatile const u32 *)PAGE_FREE);
   /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
-  mark[0] = 0xC0FFEE11u;
-  mark[1] = 0x5CEEDA7Au;
   __asm__ volatile ("dsb sy");
   park ();
 }
