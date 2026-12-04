@@ -195,6 +195,11 @@ def build(ctx, kernel=None):
     # went into the payload unpatched.
     if spec.get('panic_screen') or spec.get('entry_probe_reset_delay') or spec.get('entry_probe_reset_after'):
         screen = ['--panic-screen'] if spec.get('panic_screen') else []
+        if screen and adt.get('panic_log'):
+            # The same range the devicetree hands the kernel as its panic log. The kernel has no
+            # console and its own log is not mapped when it panics this early, so the screen also
+            # leaves the message here and the firmware reads it back on the next boot.
+            screen += ['--panic-record', str(adt['panic_log'])]
         if spec.get('entry_probe_reset_after'):
             # Stage 4 in place of stage 3: reset after the Nth call to SYMBOL in FUNCTION.
             probe = ['--reset-after', spec['entry_probe_reset_after'], '--in', spec.get('entry_probe_reset_in', '_arm_init'),

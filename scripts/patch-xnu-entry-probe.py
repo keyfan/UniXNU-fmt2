@@ -18,6 +18,12 @@ channels. The stage code lives in the zero padding after the kernel entry
                                         kernel's own frame buffer mapping and
                                         stops (scripts/xnu-panic-screen.c).
                                         --no-reset leaves out stages 3 and 4.
+  --panic-record BASE:SIZE              also copy the message into that physical
+                                        range (the board's panic_log) and mark it
+                                        complete, so firmware can read it back on
+                                        the next boot.  This is the channel for a
+                                        kernel that panics before its own panic
+                                        log is mapped.
   stage 4 (--reset-after SYMBOL)        the same wait and reset, but placed after
                                         the call to SYMBOL in --in FUNCTION (the
                                         Nth call, --occurrence). It replaces
@@ -44,6 +50,7 @@ MMU_ENABLE_VA = 0xFFFFFFF00B9D2330   # msr SCTLR_EL1, x0
 AFTER_MMU_VA = 0xFFFFFFF00B9D2350    # mov x0, #0x300000
 PANIC_VA = 0xFFFFFFF00BF69B04      # _panic
 VINFO_VA = 0xFFFFFFF00C0A2970      # _vinfo
+PANIC_RECORD = None                # (base, size) when --panic-record is given
 PANIC_CAVE_END = 0xFFFFFFF00B9D0FF0
 CAVE_SIZE = 0x60
 CAVES = {1: 0xFFFFFFF00B9D0500, 2: 0xFFFFFFF00B9D0560, 3: 0xFFFFFFF00B9D05C0, 4: 0xFFFFFFF00B9D0620}
@@ -218,6 +225,12 @@ def assemble_c(source, va, workdir, symbols):
         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
             raise SystemExit('Invalid _boot_progress_panic_text')
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
+    if PANIC_RECORD:
+        # The board's panic_log range: the message also goes there, because a kernel that
+        # panics before its own panic log is mapped can only be read back by the firmware.
+        base, size = PANIC_RECORD
+        definitions.append(f'-DPANIC_RECORD_BASE={base:#x}UL')
+        definitions.append(f'-DPANIC_RECORD_SIZE={size:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
@@ -376,6 +389,8 @@ def main():
     parser.add_argument('--reset-after', metavar='SYMBOL', help='place the reset after this call in arm_init instead of stage 3')
     parser.add_argument('--reset-before', action='store_true', help='reset at the call site before invoking SYMBOL (requires --reset-after)')
     parser.add_argument('--panic-screen', action='store_true', help='draw panic() messages on the screen')
+    parser.add_argument('--panic-record', metavar='BASE:SIZE',
+                        help='also copy the message into this physical range, for the firmware to read back')
     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
     parser.add_argument('--watchdog-wait', action='store_true', help='wait at kernel entry for the firmware watchdog, with a timed PSCI fallback')
     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
@@ -383,6 +398,16 @@ def main():
     args = parser.parse_args()
     if args.reset_before and not args.reset_after:
         raise SystemExit('--reset-before requires --reset-after')
+    if args.panic_record:
+        if not args.panic_screen:
+            raise SystemExit('--panic-record is written by the panic screen; add --panic-screen')
+        try:
+            base, size = (int(part, 0) for part in args.panic_record.split(':'))
+        except ValueError:
+            raise SystemExit('--panic-record takes BASE:SIZE in hexadecimal, for example 0xac300000:0x100000')
+        if base % 0x1000 or not 0x1000 <= size <= 0x100000 or base + size > (1 << 48):
+            raise SystemExit(f'--panic-record {base:#x}:{size:#x} is not a 4 KiB aligned range of 4 KiB..1 MiB')
+        globals()['PANIC_RECORD'] = (base, size)
     data = bytearray(args.kernel.read_bytes())
     load_segments(data)
     if args.watchdog_wait:
@@ -481,6 +506,8 @@ _start:
             raise SystemExit('Common panic funnel is missing; refuse a partially covered panic screen')
         struct.pack_into('<I', data, file_offset(common), branch(common, common_entry))
         description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
+        if PANIC_RECORD:
+            description += f', record at {PANIC_RECORD[0]:#x}'
     args.kernel.write_bytes(data)
     print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')
 

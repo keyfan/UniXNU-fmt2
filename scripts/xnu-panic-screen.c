@@ -31,14 +31,33 @@ extern const u64 gFont[];
 struct ctx {
   u8  *base;
   u32 rb, w, h, x, y;
-  u8  *log;   /* kernel buffer that also receives the formatted message (PANIC_TEXT), 0 = none */
-  u32 logn;
+  u8  *log;   /* buffer that also receives the formatted message (panic record or PANIC_TEXT), 0 = none */
+  u32 logn, logcap;
+  u32 rec;    /* the log is the board's panic record, so it needs a header when the text is complete */
 };
 
 #ifndef PANIC_TEXT
 #define PANIC_TEXT 0UL
 #endif
 #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
+
+/* The board's panic record: a physical range the firmware reads back on the next
+ * boot (EnchiladaPanicRelayDxe).  The kernel has no console and, on this board,
+ * no mapped panic log at the point panic() is reached -- gPanicBase is set by
+ * check_for_panic_log(), which runs in PE_create_console() after arm_vm_init(),
+ * and debug_putc has no buffer before debug_log_init().  The bootstrap V=P
+ * mapping, however, is still installed and is the identity, so the physical
+ * range is reachable at its own address while [0, memSize) covers it.  The
+ * layout must match uefi/EnchiladaPanicRelayDxe/EnchiladaPanicRelayDxe.c:
+ * u64 magic, u32 length, u32 generation, then the text at offset 16. */
+#ifndef PANIC_RECORD_BASE
+#define PANIC_RECORD_BASE 0UL
+#endif
+#ifndef PANIC_RECORD_SIZE
+#define PANIC_RECORD_SIZE 0UL
+#endif
+#define RECORD_MAGIC     0x52504e58554e4958UL   /* "XUNXPNR" */
+#define RECORD_LOG_BYTES 4096UL                 /* the message is far shorter; this bounds the copy */
 
 /* Last resort, and the way out of this renderer: reset the SoC through PSCI.
  *
@@ -63,7 +82,7 @@ static void put (struct ctx *g, u8 c)
   const u32 cell = 6 * SCALE, line = 14 * SCALE;
   u32 row, col, dy, dx;
 
-  if (g->log && g->logn < PANIC_TEXT_BYTES - 1 && c >= 9 && c <= 126) {
+  if (g->log && g->logn < g->logcap - 1 && c >= 9 && c <= 126) {
     g->log[g->logn++] = (c < 32) ? ' ' : c;
     g->log[g->logn] = 0;
   }
@@ -132,6 +151,17 @@ static int readable (const char *s, const u64 *args)
   (void)args;
   if (a < 0xffff000000000000UL) return 0;
   __asm__ volatile ("at s1e1r, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
+  return !(par & 1) && ((par >> 60) != 0);
+}
+
+/* Is this address writable at EL1 right now?  A translation query, no access: a
+ * store to an unmapped page inside panic() is a second fault and loses everything.
+ * The panic record lives in a physical range the firmware reserves; while the
+ * bootstrap V=P identity table is installed, its own address is the mapping. */
+static int writable (u64 a)
+{
+  u64 par;
+  __asm__ volatile ("at s1e1w, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
   return !(par & 1) && ((par >> 60) != 0);
 }
 
@@ -217,14 +247,6 @@ static void text (struct ctx *g, const char *s)
   }
 }
 
-static void hex (struct ctx *g, const char *label, u64 v)
-{
-  text (g, label);
-  put (g, '0');
-  put (g, 'x');
-  number (g, v, 16, 16, 1);
-}
-
 /* x0 = fmt as for panic(); x1 is set by the stub to the entry stack pointer. */
 __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main (const char *fmt, const u64 *args)
 {
@@ -254,6 +276,19 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.y = g.h / 8;
   g.log = 0;
   g.logn = 0;
+  g.logcap = PANIC_TEXT_BYTES;
+  g.rec = 0;
+  /* The board's panic record comes first: it is the one channel that survives the
+   * reset at the end of this function.  Its header is at offset 0 and the text at
+   * offset 16, and the header is completed only after the text, so a record cut
+   * short by a second fault is not read as a whole one.  writable() asks the MMU
+   * instead of assuming: a store to an unmapped page here would lose the message. */
+  if (PANIC_RECORD_BASE && PANIC_RECORD_SIZE > 16 + 64 && writable (PANIC_RECORD_BASE)) {
+    g.log    = (u8 *)PANIC_RECORD_BASE;
+    g.logn   = 16;
+    g.logcap = (u32)(RECORD_LOG_BYTES + 16);
+    g.rec    = 1;
+  }
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
       *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = 0;
@@ -262,7 +297,7 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.y += 8;
   /* The board's live banner keeps showing this text after the next swap paints over the screen (BootProgress.c,
    * boot_progress_panic_text). The first panic's text is kept: a buffer that already holds one is left alone. */
-  if (PANIC_TEXT && *(volatile u8 *)PANIC_TEXT == 0) {
+  if (!g.rec && PANIC_TEXT && *(volatile u8 *)PANIC_TEXT == 0) {
     g.log = (u8 *)PANIC_TEXT;
   }
   format (&g, fmt, args);
@@ -282,14 +317,17 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
       fp = (const u64 *)next;
     }
   }
+  if (g.rec) {
+    /* Text is complete: publish the length and then the magic, in that order, so
+     * the firmware never sees a magic that covers a half-written message. */
+    volatile u32 *length = (volatile u32 *)(g.log + 8);
+    volatile u64 *magic  = (volatile u64 *)g.log;
+    *length = g.logn - 16;
+    __asm__ volatile ("dsb sy");
+    *magic = RECORD_MAGIC;
+    __asm__ volatile ("dsb sy");
+  }
   g.log = 0;
-  __asm__ volatile ("dsb sy");
-  /* Resolved from this candidate's symbols by the patcher, never fixed addresses.
-   * Values are sampled at panic time and need not form an atomic VM snapshot. */
-  (void)MAX_MEM;
-  hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
-  hex (&g, "\nfree=", *(volatile const u32 *)PAGE_FREE);
-  /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
   __asm__ volatile ("dsb sy");
   park ();
 }
