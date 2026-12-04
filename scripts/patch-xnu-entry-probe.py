@@ -228,7 +228,11 @@ def assemble_c(source, va, workdir, symbols):
     if PANIC_RECORD:
         # The board's panic_log range: the message also goes there, because a kernel that
         # panics before its own panic log is mapped can only be read back by the firmware.
+        # The code reaches the range through the kernel's physmap when the bootstrap V=P
+        # table is already gone, so hand it the address of physmap_base as well.
         base, size = PANIC_RECORD
+        if '_physmap_base' in symbols:
+            definitions.append(f'-DPHYSMAP_BASE_SYM={symbols["_physmap_base"]:#x}UL')
         definitions.append(f'-DPANIC_RECORD_BASE={base:#x}UL')
         definitions.append(f'-DPANIC_RECORD_SIZE={size:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',

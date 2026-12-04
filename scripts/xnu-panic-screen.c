@@ -39,6 +39,9 @@ struct ctx {
 #ifndef PANIC_TEXT
 #define PANIC_TEXT 0UL
 #endif
+#ifndef PHYSMAP_BASE_SYM
+#define PHYSMAP_BASE_SYM 0UL   /* address of the kernel's physmap_base variable */
+#endif
 #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
 
 /* The board's panic record: a physical range the firmware reads back on the next
@@ -288,11 +291,24 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * offset 16, and the header is completed only after the text, so a record cut
    * short by a second fault is not read as a whole one.  writable() asks the MMU
    * instead of assuming: a store to an unmapped page here would lose the message. */
-  if (PANIC_RECORD_BASE && PANIC_RECORD_SIZE > 16 + 64 && writable (PANIC_RECORD_BASE)) {
-    g.log    = (u8 *)PANIC_RECORD_BASE;
-    g.logn   = 16;
-    g.logcap = (u32)(RECORD_LOG_BYTES + 16);
-    g.rec    = 1;
+  if (PANIC_RECORD_BASE && PANIC_RECORD_SIZE > 16 + 64) {
+    u64 p  = PANIC_RECORD_BASE;
+    /* A constant address: the ternary keeps the load out of builds that have none. */
+    u64 pm = PHYSMAP_BASE_SYM ? *(volatile u64 *)PHYSMAP_BASE_SYM : 0UL;
+    if (!writable (p) && pm) {
+      /* The bootstrap V=P table is TTBR0 and pmap_bootstrap() replaces it, so by
+       * the time panic() runs the identity address is usually gone while the
+       * physical range is still there.  phystokv() is physmap_base + pa, and the
+       * variable is set inside arm_vm_init() before the first panic can reach
+       * here; 0 means it was not set yet and there is no mapping to use. */
+      p = pm + p;
+    }
+    if (writable (p)) {
+      g.log    = (u8 *)p;
+      g.logn   = 16;
+      g.logcap = (u32)(RECORD_LOG_BYTES + 16);
+      g.rec    = 1;
+    }
   }
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
