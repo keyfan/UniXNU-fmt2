@@ -151,7 +151,11 @@ static int readable (const char *s, const u64 *args)
   (void)args;
   if (a < 0xffff000000000000UL) return 0;
   __asm__ volatile ("at s1e1r, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
-  return !(par & 1) && ((par >> 60) != 0);
+  /* PAR_EL1: bit 0 is the fault, [51:12] the physical address, [63:52] RES0.
+   * Testing bit 60 asked a question the architecture answers with zero for
+   * every translation, so both helpers used to say "not mapped" always. */
+  if (par & 1) return 0;
+  return ((par >> 12) << 12) == (a & ~0xfffUL);
 }
 
 /* Is this address writable at EL1 right now?  A translation query, no access: a
@@ -162,7 +166,8 @@ static int writable (u64 a)
 {
   u64 par;
   __asm__ volatile ("at s1e1w, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
-  return !(par & 1) && ((par >> 60) != 0);
+  if (par & 1) return 0;
+  return ((par >> 12) << 12) == (a & ~0xfffUL);
 }
 
 static void format (struct ctx *g, const char *fmt, const u64 *args)
