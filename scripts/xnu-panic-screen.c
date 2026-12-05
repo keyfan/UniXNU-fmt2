@@ -325,8 +325,15 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * translation hands back, which the bootstrap identity table covers.  The
    * firmware finds the record by scanning DRAM for the magic, so both work. */
   const u64 slot = (u64)PANIC_SLOT;
+  u64       sctlr;
   u64       at = 0;
-  if (slot != 0) {
+  __asm__ volatile ("mrs %0, sctlr_el1" : "=r" (sctlr));
+  if ((sctlr & 1UL) == 0) {
+    /* The MMU is still off here: the loader's address is physical and there is
+     * no table to ask, so store straight into DRAM, which is identity mapped
+     * for as long as no translation exists. */
+    at = (u64)PANIC_RECORD_BASE;
+  } else if (slot != 0) {
     if (mapped_writable (slot)) {
       at = slot;
     } else {
