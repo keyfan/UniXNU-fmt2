@@ -63,7 +63,7 @@ struct ctx {
 #define PANIC_SLOT 0UL   /* link-time VA of a writable kernel data page that holds the record */
 #endif
 #define RECORD_MAGIC     0x52504e58554e4958UL   /* "XUNXPNR" */
-#define RECORD_LOG_BYTES 4096UL                 /* the message is far shorter; this bounds the copy */
+#define RECORD_LOG_BYTES 0xF00UL                /* keeps header + text inside the one 4 KiB page */
 
 /* Last resort, and the way out of this renderer: reset the SoC through PSCI.
  *
@@ -315,8 +315,9 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * offset 16, and the header is completed only after the text, so a record cut
    * short by a second fault is not read as a whole one.  writable() asks the MMU
    * instead of assuming: a store to an unmapped page here would lose the message. */
+#if PANIC_RECORD_SIZE > 80
   const u64 slot = (u64)PANIC_SLOT;
-  if (PANIC_RECORD_BASE && PANIC_RECORD_SIZE > 16 + 64 && slot && mapped_writable (slot)) {
+  if (slot != 0 && mapped_writable (slot)) {
     /* The record lives in a page of the kernel's own writable data, so it is
      * reachable through the kernel's own mapping whatever the firmware did to
      * the physical range.  The firmware finds it by scanning DRAM for the
@@ -326,6 +327,7 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     g.logcap = (u32)(RECORD_LOG_BYTES + 16);
     g.rec    = 1;
   }
+#endif
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
       *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = 0;
@@ -362,6 +364,14 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     *length = g.logn - 16;
     __asm__ volatile ("dsb sy");
     *magic = RECORD_MAGIC;
+    __asm__ volatile ("dsb sy");
+    /* PSCI SYSTEM_RESET leaves dirty lines in the cache, so on 2026-12-05 the
+     * firmware read the page back as zeros while the marker the firmware itself
+     * wrote survived.  Clean every line of the record to the point of
+     * coherency before the reset is allowed to happen. */
+    for (u64 line = (u64)g.log & ~63UL; line < (u64)g.log + 16UL + (u64)*length; line += 64UL) {
+      __asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+    }
     __asm__ volatile ("dsb sy");
   }
   g.log = 0;
