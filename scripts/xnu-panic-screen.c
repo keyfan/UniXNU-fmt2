@@ -307,9 +307,10 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.rb = 1;
   g.w = 0;
   g.h = 0;
-  if (fmt == 0) {
-    park ();
-  }
+  /* panic() can be entered without a format string: the exception handler calls
+   * the funnel with whatever is in x0.  Parking here threw away the one fact that
+   * could be recorded, so an empty format is now treated as a message with no
+   * text -- the record still gets its magic and the firmware reports it. */
   if (mapped_readable ((u64)v)) {
     g.base = (u8 *)v->v_baseaddr;
     g.rb   = v->v_rowbytes;
@@ -396,7 +397,9 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   g.y += 8;
   /* PANIC_TEXT is not a symbol in this kernel (llvm-nm: no _boot_progress_panic_text), so the
    * banner channel is dead here; the record above is the only survivor. */
-  format (&g, fmt, args);
+  if (fmt != 0) {
+    format (&g, fmt, args);
+  }
   if (g.rec) {
     /* Text is complete: publish the length and then the magic, in that order, so
      * the firmware never sees a magic that covers a half-written message. */
