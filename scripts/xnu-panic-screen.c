@@ -333,6 +333,10 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
      * no table to ask, so store straight into DRAM, which is identity mapped
      * for as long as no translation exists. */
     at = (u64)PANIC_RECORD_BASE;
+  } else if (PANIC_RECORD_BASE != 0 && mapped_writable ((u64)PANIC_RECORD_BASE)) {
+    /* The bootstrap identity block runs from the image's physical base upward,
+     * so the board's own record address is reachable while it is in place. */
+    at = (u64)PANIC_RECORD_BASE;
   } else if (slot != 0) {
     if (mapped_writable (slot)) {
       at = slot;
