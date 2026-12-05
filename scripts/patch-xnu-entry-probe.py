@@ -232,7 +232,7 @@ def assemble_c(source, va, workdir, symbols):
         # table is already gone, so hand it the address of physmap_base as well.
         base, size = PANIC_RECORD
         if '_physmap_base' in symbols:
-            definitions.append(f'-DPHYSMAP_BASE_SYM={symbols["_physmap_base"]:#x}UL')
+            definitions.append(f'-DPHYSMAP_SYM={symbols["_physmap_base"]:#x}UL')
         if '_panic_text_len' in symbols:
             definitions.append(f'-DPANIC_SLOT={symbols["_panic_text_len"] & ~0xfff:#x}UL')
         definitions.append(f'-DPANIC_RECORD_BASE={base:#x}UL')

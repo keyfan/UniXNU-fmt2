@@ -62,6 +62,9 @@ struct ctx {
 #ifndef PANIC_SLOT
 #define PANIC_SLOT 0UL   /* link-time VA of a writable kernel data page that holds the record */
 #endif
+#ifndef PHYSMAP_SYM
+#define PHYSMAP_SYM 0UL  /* address of the kernel's physmap_base global */
+#endif
 #define RECORD_MAGIC     0x52504e58554e4958UL   /* "XUNXPNR" */
 #define RECORD_LOG_BYTES 0xF00UL                /* keeps header + text inside the one 4 KiB page */
 
@@ -316,13 +319,28 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * short by a second fault is not read as a whole one.  writable() asks the MMU
    * instead of assuming: a store to an unmapped page here would lose the message. */
 #if PANIC_RECORD_SIZE > 80
+  /* Two ways to reach the same page of the kernel's own data: through the
+   * kernel's high mapping (the ordinary case), or, when that mapping is still
+   * read-only at this point of arm_vm_init, through the physical address the
+   * translation hands back, which the bootstrap identity table covers.  The
+   * firmware finds the record by scanning DRAM for the magic, so both work. */
   const u64 slot = (u64)PANIC_SLOT;
-  if (slot != 0 && mapped_writable (slot)) {
-    /* The record lives in a page of the kernel's own writable data, so it is
-     * reachable through the kernel's own mapping whatever the firmware did to
-     * the physical range.  The firmware finds it by scanning DRAM for the
-     * magic, because the kernel cannot know its physical load address here. */
-    g.log    = (u8 *)slot;
+  u64       at = 0;
+  if (slot != 0) {
+    if (mapped_writable (slot)) {
+      at = slot;
+    } else {
+      /* The kernel's own page can still be read-only this early, but the
+       * physmap maps all of DRAM writable: go through physmap_base + pa. */
+      const u64 pa = probe (slot, 0);
+      const u64 pm = PHYSMAP_SYM ? *(volatile u64 *)PHYSMAP_SYM : 0UL;
+      if (pa != 0 && pm != 0 && mapped_writable (pm + pa)) {
+        at = pm + pa;
+      }
+    }
+  }
+  if (at != 0) {
+    g.log    = (u8 *)at;
     g.logn   = 16;
     g.logcap = (u32)(RECORD_LOG_BYTES + 16);
     g.rec    = 1;
@@ -334,28 +352,9 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     }
   }
   g.y += 8;
-  /* The board's live banner keeps showing this text after the next swap paints over the screen (BootProgress.c,
-   * boot_progress_panic_text). The first panic's text is kept: a buffer that already holds one is left alone. */
-  if (!g.rec && PANIC_TEXT && *(volatile u8 *)PANIC_TEXT == 0) {
-    g.log = (u8 *)PANIC_TEXT;
-  }
+  /* PANIC_TEXT is not a symbol in this kernel (llvm-nm: no _boot_progress_panic_text), so the
+   * banner channel is dead here; the record above is the only survivor. */
   format (&g, fmt, args);
-  /* The return addresses up the frame pointer chain: the exception entry links the panic's frames to the code that faulted, so this
-   * names the callers the message leaves out. Stops at a pointer outside the kernel's range, a misaligned one or one that does not
-   * move up the stack. */
-  {
-    const u64 *fp = (const u64 *)__builtin_frame_address (0);
-    text (&g, "\nframes");
-    for (unsigned i = 0; i < 24; i++) {
-      const u64 at = (u64)fp;
-      if (at < 0xfffffff000000000UL || (at & 15)) break;
-      const u64 next = fp[0], lr = fp[1] & 0x0000007fffffffffUL;   /* the return address without its pointer authentication bits */
-      put (&g, ' ');
-      number (&g, lr | 0xffffff8000000000UL, 16, 16, 1);
-      if (next <= at) break;
-      fp = (const u64 *)next;
-    }
-  }
   if (g.rec) {
     /* Text is complete: publish the length and then the magic, in that order, so
      * the firmware never sees a magic that covers a half-written message. */
