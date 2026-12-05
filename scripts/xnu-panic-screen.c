@@ -200,6 +200,14 @@ static int mapped_writable (u64 a)
   return !(par & 1);
 }
 
+/* Is this address readable at EL1 right now?  Same query, read permission. */
+static int mapped_readable (u64 a)
+{
+  u64 par;
+  __asm__ volatile ("at s1e1r, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
+  return !(par & 1);
+}
+
 static void format (struct ctx *g, const char *fmt, const u64 *args)
 {
   u32 i, used = 0;
@@ -290,18 +298,29 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   u32 row, col;
 
   __asm__ volatile ("msr daifset, #15");
-  g.base = (u8 *)v->v_baseaddr;
-  g.rb   = v->v_rowbytes;
-  g.w    = v->v_width;
-  g.h    = v->v_height;
+  /* VINFO is a symbol in the kernel's own data, and at this point of arm_vm_init
+   * that page may not be writable -- but it is always readable once the kernel
+   * image is mapped, and the bootstrap table covers it.  A fault here would
+   * never reach the record below, so read it through a translation query and
+   * fall back to "no frame buffer" rather than dying on the load. */
+  g.base = 0;
+  g.rb = 1;
+  g.w = 0;
+  g.h = 0;
   if (fmt == 0) {
     park ();
+  }
+  if (mapped_readable ((u64)v)) {
+    g.base = (u8 *)v->v_baseaddr;
+    g.rb   = v->v_rowbytes;
+    g.w    = v->v_width;
+    g.h    = v->v_height;
   }
   /* A frame buffer that is not usable yet must not swallow the message: put()
    * copies every character into PANIC_TEXT first, and a zero width and height
    * makes it skip the pixel stores.  park() resets the SoC, so the next boot's
    * banner can repaint that buffer. */
-  if (g.base == 0 || v->v_depth != 32) {
+  if (g.base == 0 || v->v_depth != 32 || !mapped_writable ((u64)g.base)) {
     g.base = (u8 *)1;
     g.rb   = 1;
     g.w    = 0;
@@ -357,6 +376,18 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     g.rec    = 1;
   }
 #endif
+  if (g.rec) {
+    /* Arm the record before anything else can fault.  A magic with length
+     * 0xFFFFFFFF says "this address was reachable and the text never completed",
+     * which separates a bad address from a crash inside format().  The real
+     * publish at the end overwrites both fields. */
+    *(volatile u32 *)(g.log + 8) = 0xFFFFFFFFu;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    *(volatile u64 *)g.log = RECORD_MAGIC;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    __asm__ volatile ("dc cvac, %0" : : "r" ((u64)g.log & ~63UL) : "memory");
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
       *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = 0;
