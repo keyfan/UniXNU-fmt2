@@ -59,6 +59,9 @@ struct ctx {
 #ifndef PANIC_RECORD_SIZE
 #define PANIC_RECORD_SIZE 0UL
 #endif
+#ifndef PANIC_SLOT
+#define PANIC_SLOT 0UL   /* link-time VA of a writable kernel data page that holds the record */
+#endif
 #define RECORD_MAGIC     0x52504e58554e4958UL   /* "XUNXPNR" */
 #define RECORD_LOG_BYTES 4096UL                 /* the message is far shorter; this bounds the copy */
 
@@ -148,29 +151,50 @@ static void number (struct ctx *g, u64 value, u32 base, u32 width, int zero)
  * and exit reason) live outside the linked image. AT performs a hardware
  * translation query only: no table edits, mappings, or exception bypass.
  * Refuse user pointers, translation faults and device-memory attributes. */
+#define DRAM_BASE 0x80000000UL
+#define DRAM_END  0x1000000000UL
+
+/* Where does this address translate to?  0 on a translation fault.  PAR_EL1
+ * bit 0 is the fault and [51:12] the physical address; [63:52] is RES0, which
+ * is why comparing bit 60 said "not mapped" for every address ever. */
+static u64 probe (u64 a, int write)
+{
+  u64 par;
+  if (write) {
+    __asm__ volatile ("at s1e1w, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
+  } else {
+    __asm__ volatile ("at s1e1r, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
+  }
+  if (par & 1) return 0;
+  return (par & 0x000FFFFFFFFFF000UL) | (a & 0xFFFUL);
+}
+
+/* A kernel string must translate, and to DRAM: reading a device page would hang
+ * the core with the message still unwritten.  The identity test that used to be
+ * here rejected every kernel address, because the kernel is not mapped at its
+ * own physical address. */
 static int readable (const char *s, const u64 *args)
 {
-  u64 a = (u64)s, par;
+  u64 a = (u64)s, pa;
   (void)args;
   if (a < 0xffff000000000000UL) return 0;
-  __asm__ volatile ("at s1e1r, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
-  /* PAR_EL1: bit 0 is the fault, [51:12] the physical address, [63:52] RES0.
-   * Testing bit 60 asked a question the architecture answers with zero for
-   * every translation, so both helpers used to say "not mapped" always. */
-  if (par & 1) return 0;
-  return ((par >> 12) << 12) == (a & ~0xfffUL);
+  pa = probe (a, 0);
+  return pa >= DRAM_BASE && pa < DRAM_END;
 }
 
 /* Is this address writable at EL1 right now?  A translation query, no access: a
  * store to an unmapped page inside panic() is a second fault and loses everything.
  * The panic record lives in a physical range the firmware reserves; while the
  * bootstrap V=P identity table is installed, its own address is the mapping. */
-static int writable (u64 a)
+/* Is this kernel VA mapped and writable at EL1 right now?  A translation query,
+ * not an access: a store to an unmapped page inside panic() is a second fault
+ * and loses everything.  PAR_EL1 bit 0 is the fault; where it translates to is
+ * irrelevant here, because the record page is a page of the kernel's own data. */
+static int mapped_writable (u64 a)
 {
   u64 par;
   __asm__ volatile ("at s1e1w, %1; isb; mrs %0, par_el1" : "=r" (par) : "r" (a) : "memory");
-  if (par & 1) return 0;
-  return ((par >> 12) << 12) == (a & ~0xfffUL);
+  return !(par & 1);
 }
 
 static void format (struct ctx *g, const char *fmt, const u64 *args)
@@ -291,24 +315,16 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * offset 16, and the header is completed only after the text, so a record cut
    * short by a second fault is not read as a whole one.  writable() asks the MMU
    * instead of assuming: a store to an unmapped page here would lose the message. */
-  if (PANIC_RECORD_BASE && PANIC_RECORD_SIZE > 16 + 64) {
-    u64 p  = PANIC_RECORD_BASE;
-    /* A constant address: the ternary keeps the load out of builds that have none. */
-    u64 pm = PHYSMAP_BASE_SYM ? *(volatile u64 *)PHYSMAP_BASE_SYM : 0UL;
-    if (!writable (p) && pm) {
-      /* The bootstrap V=P table is TTBR0 and pmap_bootstrap() replaces it, so by
-       * the time panic() runs the identity address is usually gone while the
-       * physical range is still there.  phystokv() is physmap_base + pa, and the
-       * variable is set inside arm_vm_init() before the first panic can reach
-       * here; 0 means it was not set yet and there is no mapping to use. */
-      p = pm + p;
-    }
-    if (writable (p)) {
-      g.log    = (u8 *)p;
-      g.logn   = 16;
-      g.logcap = (u32)(RECORD_LOG_BYTES + 16);
-      g.rec    = 1;
-    }
+  const u64 slot = (u64)PANIC_SLOT;
+  if (PANIC_RECORD_BASE && PANIC_RECORD_SIZE > 16 + 64 && slot && mapped_writable (slot)) {
+    /* The record lives in a page of the kernel's own writable data, so it is
+     * reachable through the kernel's own mapping whatever the firmware did to
+     * the physical range.  The firmware finds it by scanning DRAM for the
+     * magic, because the kernel cannot know its physical load address here. */
+    g.log    = (u8 *)slot;
+    g.logn   = 16;
+    g.logcap = (u32)(RECORD_LOG_BYTES + 16);
+    g.rec    = 1;
   }
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {

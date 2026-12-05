@@ -233,6 +233,8 @@ def assemble_c(source, va, workdir, symbols):
         base, size = PANIC_RECORD
         if '_physmap_base' in symbols:
             definitions.append(f'-DPHYSMAP_BASE_SYM={symbols["_physmap_base"]:#x}UL')
+        if '_panic_text_len' in symbols:
+            definitions.append(f'-DPANIC_SLOT={symbols["_panic_text_len"] & ~0xfff:#x}UL')
         definitions.append(f'-DPANIC_RECORD_BASE={base:#x}UL')
         definitions.append(f'-DPANIC_RECORD_SIZE={size:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
