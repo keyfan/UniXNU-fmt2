@@ -386,23 +386,16 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     __asm__ volatile ("dc cvac, %0" : : "r" ((u64)g.log & ~63UL) : "memory");
     __asm__ volatile ("dsb sy" ::: "memory");
   }
+  /* The background carries the answer: a dark green screen means the record was
+   * armed (the physmap existed, so the message is also in DRAM), a dark red one
+   * means this panic came before the physmap and the screen is all there is. */
+  const u32 bg = g.rec ? 0x00003000u : 0x00300000u;
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
-      *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = 0;
+      *(volatile u32 *)(g.base + (u64)row * g.rb + (u64)col * 4) = bg;
     }
   }
   g.y += 8;
-  /* One glance at the top-left corner says whether the record was armed: green
-   * means the panel is only half the message, red means this panic happened
-   * before the physmap existed and the panel is all there is. */
-  if ((u64)g.base > 1 && g.w > 40 && g.h > 40) {
-    const u32 corner = g.rec ? 0x0000C000u : 0x00C00000u;
-    for (u64 r = 0; r < 40; r++) {
-      for (u64 c = 0; c < 40; c++) {
-        *(volatile u32 *)(g.base + r * g.rb + c * 4) = corner;
-      }
-    }
-  }
   /* PANIC_TEXT is not a symbol in this kernel (llvm-nm: no _boot_progress_panic_text), so the
    * banner channel is dead here; the record above is the only survivor. */
   if (fmt != 0) {
