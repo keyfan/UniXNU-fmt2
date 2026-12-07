@@ -39,8 +39,8 @@ struct ctx {
 #ifndef PANIC_TEXT
 #define PANIC_TEXT 0UL
 #endif
-#ifndef PHYSMAP_BASE_SYM
-#define PHYSMAP_BASE_SYM 0UL   /* address of the kernel's physmap_base variable */
+#ifndef PHYSMAP_SYM
+#define PHYSMAP_SYM 0UL   /* address of the kernel's physmap_base variable */
 #endif
 #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
 
@@ -352,24 +352,20 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * short by a second fault is not read as a whole one.  writable() asks the MMU
    * instead of assuming: a store to an unmapped page here would lose the message. */
 #if PANIC_RECORD_SIZE > 80
-  /* Two ways to reach the same page of the kernel's own data: through the
-   * kernel's high mapping (the ordinary case), or, when that mapping is still
-   * read-only at this point of arm_vm_init, through the physical address the
-   * translation hands back, which the bootstrap identity table covers.  The
-   * firmware finds the record by scanning DRAM for the magic, so both work. */
-  /* Every query about writability (at s1e1w, par_el1, sctlr_el1, physmap_base)
-   * came back empty-handed on this board, so this build stops asking.  The page
-   * _panic_text_len lives in sits inside __DATA (0xfffffff007a3c000 plus
-   * 0x11c000 bytes), which the kernel maps writable from pmap_bootstrap on --
-   * and the panics we are chasing all happen well after that.  Store there and
-   * let a fault speak for itself: a fault inside panic() is itself the answer
-   * (it means the page is not what the link map said it was). */
-  const u64 slot = (u64)PANIC_SLOT;
+  /* The record goes where the firmware's marker lives, outside the payload
+   * image: a page inside the image is rewritten by the loader on every boot
+   * before EnchiladaPanicRelayDxe runs, so a record left there last time is
+   * gone by the time the driver looks for it (measured 2026-12-07: the page at
+   * image base + 0xb4c000 came back holding kernel data, not the magic).
+   * Reaching an address outside the image from the panic path needs the
+   * physmap, which exists once arm_vm_init has run; _physmap_base is 0 before
+   * that and then the record is simply not written.  A green block in the
+   * top-left corner says the record was armed, red says it was not, so a
+   * photograph of the panel answers which without a console. */
+  const u64 pm = PHYSMAP_SYM ? *(volatile u64 *)PHYSMAP_SYM : 0;
   u64       at = 0;
-  if (slot != 0) {
-    at = slot;
-  } else if (PANIC_RECORD_BASE != 0) {
-    at = (u64)PANIC_RECORD_BASE;
+  if (pm != 0 && PANIC_RECORD_BASE != 0) {
+    at = pm + (u64)PANIC_RECORD_BASE;
   }
   if (at != 0) {
     g.log    = (u8 *)at;
@@ -396,6 +392,17 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
     }
   }
   g.y += 8;
+  /* One glance at the top-left corner says whether the record was armed: green
+   * means the panel is only half the message, red means this panic happened
+   * before the physmap existed and the panel is all there is. */
+  if ((u64)g.base > 1 && g.w > 40 && g.h > 40) {
+    const u32 corner = g.rec ? 0x0000C000u : 0x00C00000u;
+    for (u64 r = 0; r < 40; r++) {
+      for (u64 c = 0; c < 40; c++) {
+        *(volatile u32 *)(g.base + r * g.rb + c * 4) = corner;
+      }
+    }
+  }
   /* PANIC_TEXT is not a symbol in this kernel (llvm-nm: no _boot_progress_panic_text), so the
    * banner channel is dead here; the record above is the only survivor. */
   if (fmt != 0) {
