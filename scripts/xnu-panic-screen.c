@@ -79,6 +79,19 @@ struct ctx {
 __attribute__((noreturn)) static void park (void)
 {
   register u64 function_id __asm__("x0") = 0x84000009UL;   /* PSCI SYSTEM_RESET */
+  u64 freq, start, now;
+
+  /* Wait fifteen seconds before the reset.  This is the only signal the probe
+   * has left: a reset after the wait proves this function ran, which proves the
+   * panic monitor was called AND that the record store above did not fault.  An
+   * instant reset then means the reset came from somewhere else, and a hang
+   * means the record store faulted.  The counter is free of the MMU, so it keeps
+   * counting through whatever state the kernel is in. */
+  __asm__ volatile ("isb; mrs %0, cntfrq_el0" : "=r" (freq) : : "memory");
+  __asm__ volatile ("isb; mrs %0, cntpct_el0" : "=r" (start) : : "memory");
+  do {
+    __asm__ volatile ("isb; mrs %0, cntpct_el0" : "=r" (now) : : "memory");
+  } while (now - start < freq * 15UL);
 
   __asm__ volatile ("dsb sy; smc #0" : "+r" (function_id) : : "memory");
   for (;;) {
@@ -344,31 +357,19 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
    * read-only at this point of arm_vm_init, through the physical address the
    * translation hands back, which the bootstrap identity table covers.  The
    * firmware finds the record by scanning DRAM for the magic, so both work. */
+  /* Every query about writability (at s1e1w, par_el1, sctlr_el1, physmap_base)
+   * came back empty-handed on this board, so this build stops asking.  The page
+   * _panic_text_len lives in sits inside __DATA (0xfffffff007a3c000 plus
+   * 0x11c000 bytes), which the kernel maps writable from pmap_bootstrap on --
+   * and the panics we are chasing all happen well after that.  Store there and
+   * let a fault speak for itself: a fault inside panic() is itself the answer
+   * (it means the page is not what the link map said it was). */
   const u64 slot = (u64)PANIC_SLOT;
-  u64       sctlr;
   u64       at = 0;
-  __asm__ volatile ("mrs %0, sctlr_el1" : "=r" (sctlr));
-  if ((sctlr & 1UL) == 0) {
-    /* The MMU is still off here: the loader's address is physical and there is
-     * no table to ask, so store straight into DRAM, which is identity mapped
-     * for as long as no translation exists. */
+  if (slot != 0) {
+    at = slot;
+  } else if (PANIC_RECORD_BASE != 0) {
     at = (u64)PANIC_RECORD_BASE;
-  } else if (PANIC_RECORD_BASE != 0 && mapped_writable ((u64)PANIC_RECORD_BASE)) {
-    /* The bootstrap identity block runs from the image's physical base upward,
-     * so the board's own record address is reachable while it is in place. */
-    at = (u64)PANIC_RECORD_BASE;
-  } else if (slot != 0) {
-    if (mapped_writable (slot)) {
-      at = slot;
-    } else {
-      /* The kernel's own page can still be read-only this early, but the
-       * physmap maps all of DRAM writable: go through physmap_base + pa. */
-      const u64 pa = probe (slot, 0);
-      const u64 pm = PHYSMAP_SYM ? *(volatile u64 *)PHYSMAP_SYM : 0UL;
-      if (pa != 0 && pm != 0 && mapped_writable (pm + pa)) {
-        at = pm + pa;
-      }
-    }
   }
   if (at != 0) {
     g.log    = (u8 *)at;
