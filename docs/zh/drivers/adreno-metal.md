@@ -1,5 +1,9 @@
 # AdrenoMetal
 
+::: warning LLM-Docs 进度与 PR 同步要求
+修改 `AdrenoMetal` 或提交 GPU 相关 PR 前，先查阅 [UniXNU/LLM-Docs](https://github.com/UniXNU/LLM-Docs) 中的当前进度、启动参数、已知边界和历史结论。提交 GPU 相关 PR 时必须按 [CONTRIBUTING.md](https://github.com/UniXNU/LLM-Docs/blob/main/CONTRIBUTING.md) 同步更新 `UniXNU/LLM-Docs` 并在两个 PR 中互链。
+:::
+
 启用 `diag=1` 时，编码批次结束记录（类型 14、阶段 3）的 `d` 字段保存编码线程使用的 CPU 微秒数。将它与配对开始、结束记录的实际耗时比较，可区分计算与等待。`TUC` 行记录 Turnip BO 缓存的查询、命中、插入、淘汰和完整清空次数。
 
 AdrenoMetal 通过 `MTLAddDevice` 发布 Metal 设备。metal2vulkan 将 AIR 翻译为 SPIR-V，Turnip 完成编译，并向 [Adreno740](/zh/drivers/adreno740) 提交任务。固件、电源投票和显示集成由设备仓库提供。
@@ -141,3 +145,7 @@ python3 scripts/check-native-metal-frontend-host.py
 `python3 scripts/package-metal-bridge.py OUTPUT.tar.zst --target macos27` 将当前静态库、构建标识和组件源码打包，供 CI 复用。
 
 Darwin后端依据`NativeAdrenoParamsOwnedCoherent`枚举cached/coherent内存，与CPU映射模式保持一致。校准时间戳在原生GMU时钟探测成功后启用。DEBUG日志记录内存和时钟能力来源。本地一致性内存测试配置需要`gpu-owned-coherent=1`，渲染仍待实机验证。
+
+## 合成工作线程调度
+
+渲染服务在四个runtime工作者就绪前设置user-interactive QoS。编码线程取得CoreAnimation的Mach调度策略后，将该策略传给runtime工作者；线程权利数量有界，设置失败会重试。Darwin围栏watcher继承请求线程的QoS和相对优先级。普通客户端、编译及缓存辅助线程保持原调度行为。新增 `nmb_device_open_with_worker_start` 接收进程生命周期内有效的线程安全回调，原入口继续保留。
